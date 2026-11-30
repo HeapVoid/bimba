@@ -123,6 +123,21 @@ describe('HMR client', () => {
 		expect(env.overlay).toBeUndefined()
 	})
 
+	test('scopes compile diagnostics and overlay to resources requested by the current tab', async () => {
+		const env = await client()
+		const seen = []
+		env.window.bimba.onDiagnostics(items => seen.push(items))
+		await env.message({
+			type: 'diagnostics',
+			items: [{ file: 'src/other.imba', paths: ['/src/other.imba'], errors: [{ message: 'Broken other', line: 0 }] }],
+		})
+		expect(seen).toEqual([[]])
+		expect(env.overlay).toBeUndefined()
+		env.requested('http://localhost/src/other.imba', 'other')
+		expect(seen).toEqual([[], [{ file: 'src/other.imba', message: 'Broken other', line: 1 }]])
+		expect(env.overlay.innerHTML).toContain('Broken other')
+	})
+
 	test('refreshes a linked stylesheet when one of its nested CSS imports changes', async () => {
 		const env = await client()
 		const link = {rel:'stylesheet',href:'http://localhost/src/theme.css',sheet:{href:'http://localhost/src/theme.css',cssRules:[{styleSheet:{href:'http://localhost/src/nested.css',cssRules:[]}}]}}

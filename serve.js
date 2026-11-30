@@ -301,7 +301,10 @@ ${fileUrl.toString()}
 	function _rememberRequest(name) {
 		try {
 			const url = new URL(name, location.href);
-			if (url.origin === location.origin) _requestedPaths.add(url.pathname);
+			if (url.origin === location.origin) {
+				_requestedPaths.add(url.pathname);
+				return url.pathname;
+			}
 		} catch (_) {}
 	}
 	function _readRequests() {
@@ -310,11 +313,15 @@ ${fileUrl.toString()}
 	}
 	_readRequests();
 	const _requestObserver = new PerformanceObserver(list => {
-		for (const entry of list.getEntries()) _rememberResource(entry);
+		const paths = new Set(list.getEntries().map(_rememberResource).filter(Boolean));
+		if (paths.size && Array.from(_compileErrors.values()).some(item => item.paths.some(url => paths.has(url)))) {
+			publishDiagnostics();
+			renderErrors();
+		}
 	});
 	_requestObserver.observe({ type: 'resource', buffered: true });
 	function _rememberResource(entry) {
-		if (['script', 'link', 'css'].includes(entry.initiatorType)) _rememberRequest(entry.name);
+		if (['script', 'link', 'css', 'other', ''].includes(entry.initiatorType)) return _rememberRequest(entry.name);
 	}
 
 	function _completedModule(file) {
@@ -504,7 +511,7 @@ ${fileUrl.toString()}
 			if      (msg.type === 'update' || msg.type === 'css') _applyUpdate(msg);
 			else if (msg.type === 'reload')      _applyUpdate(msg);
 			else if (msg.type === 'diagnostics') restoreDiagnostics(msg.items);
-			else if (msg.type === 'error')       showError(msg.file, msg.errors, msg.time);
+			else if (msg.type === 'error')       showError(msg.file, msg.errors, msg.time, msg.paths);
 			else if (msg.type === 'clear-error') clearError(msg.file);
 		};
 
@@ -530,8 +537,17 @@ ${fileUrl.toString()}
 		return () => _diagnosticListeners.delete(subscription);
 	}
 
+	function relevantErrors() {
+		_readRequests();
+		return Array.from(_compileErrors).filter(([file, item]) => {
+			if (_completedModule(file)) return true;
+			const paths = item.paths?.length ? item.paths : [fileUrl(normalizeFile(file))];
+			return paths.some(url => url === location.pathname || _requestedPaths.has(url));
+		});
+	}
+
 	function publishDiagnostics() {
-		const snapshot = Object.freeze(Array.from(_compileErrors).flatMap(([file, item]) =>
+		const snapshot = Object.freeze(relevantErrors().flatMap(([file, item]) =>
 			item.errors.map(error => Object.freeze({
 				file, message: error.message,
 				line: Number.isInteger(error.line) ? error.line + 1 : undefined,
@@ -545,8 +561,8 @@ ${fileUrl.toString()}
 
 	function restoreDiagnostics(items) {
 		_compileErrors.clear();
-		for (const {file, errors, time} of items) {
-			_compileErrors.set(normalizeFile(file), {errors, time});
+		for (const {file, errors, time, paths = []} of items) {
+			_compileErrors.set(normalizeFile(file), {errors, time, paths});
 		}
 		publishDiagnostics();
 		renderErrors();
@@ -580,7 +596,8 @@ ${fileUrl.toString()}
 		if (!document.body) return;
 		let overlay = document.getElementById('__bimba_error__');
 
-		if (!_compileErrors.size) {
+		const files = relevantErrors();
+		if (!files.length) {
 			if (overlay) overlay.remove();
 			return;
 		}
@@ -593,7 +610,6 @@ ${fileUrl.toString()}
 			document.body.appendChild(overlay);
 		}
 
-		const files = Array.from(_compileErrors.entries());
 		overlay.innerHTML =
 			'<div style="background:#1a1a1a;border:1px solid #ff4444;border-radius:8px;max-width:900px;width:100%;max-height:90vh;overflow:auto;box-shadow:0 0 40px rgba(255,68,68,.3)">' +
 				'<div style="background:#ff4444;color:#fff;padding:10px 16px;font-size:13px;font-weight:600;display:flex;justify-content:space-between;align-items:center">' +
@@ -621,12 +637,13 @@ ${fileUrl.toString()}
 			'</div>';
 	}
 
-	function showError(file, errors, time) {
+	function showError(file, errors, time, paths = []) {
 		const displayFile = normalizeFile(file);
 		for (const key of Array.from(_compileErrors.keys())) {
 			if (sameFile(key, displayFile)) _compileErrors.delete(key);
 		}
 		_compileErrors.set(displayFile, {
+			paths,
 			errors: Array.isArray(errors) ? errors : [errors],
 			time: time || new Date().toLocaleTimeString(),
 		});
@@ -648,7 +665,7 @@ ${fileUrl.toString()}
 		renderErrors();
 	}
 
-	if (!document.body) document.addEventListener('DOMContentLoaded', renderErrors, {once:true});
+	if (!document.body) document.addEventListener('DOMContentLoaded', () => { publishDiagnostics(); renderErrors(); }, {once:true});
 	window.bimba = Object.freeze({onDiagnostics});
 	window.dispatchEvent(new Event('bimba:hmr-ready'));
 	connect();
@@ -931,7 +948,7 @@ export function serve(entrypoint, flags = {}) {
 				clearError(file)
 				return new Response('Not Found', {status:404})
 			}
-			return errorResponse(file, [error])
+			return responseError(file, [error])
 		}
 	}
 
@@ -1312,10 +1329,10 @@ export function serve(entrypoint, flags = {}) {
 		const file = item.file
 		if (_isTTY) renderActiveErrors()
 		else printStatus(file, 'fail', item.errors)
-		broadcast({ type: 'error', file, time: item.time, errors: item.payload })
+		broadcast({ type: 'error', file, paths: item.paths, time: item.time, errors: item.payload })
 	}
 
-	function reportError(file, errors) {
+	function reportError(file, errors, paths = []) {
 		const display = normalizeFile(file)
 		const key = errorKey(display)
 		const terminalKey = terminalErrorKey(display)
@@ -1329,8 +1346,11 @@ export function serve(entrypoint, flags = {}) {
 			|| previous?.printSignature === printSignature
 			|| recent?.signature === printSignature
 
+		const filepath = existingFileForError(display)
 		const item = {
 			file: display,
+			paths: [...new Set([...(previous?.paths || []), ...paths,
+				...(filepath ? modulePaths(filepath) : [fileUrl(unprefixFile(display))])])],
 			signature,
 			printSignature,
 			errors: list,
@@ -1343,7 +1363,7 @@ export function serve(entrypoint, flags = {}) {
 		// Repeated reports of the same active error update the browser overlay,
 		// but never print or re-render another terminal entry until clear-error.
 		if (duplicate) {
-			broadcast({ type: 'error', file: display, time: item.time, errors: item.payload })
+			broadcast({ type: 'error', file: display, paths: item.paths, time: item.time, errors: item.payload })
 			return
 		}
 
@@ -1355,9 +1375,9 @@ export function serve(entrypoint, flags = {}) {
 		return list.map(errorMessage).join('\n')
 	}
 
-	function errorResponse(file, errors, status = 500) {
-		reportError(file, errors)
-		return new Response(errorText(errors), { status })
+	function responseError(file, errors, paths) {
+		reportError(file, errors, paths)
+		return new Response(errorText(errors), { status: 500 })
 	}
 
 	function clearError(file) {
@@ -1538,6 +1558,7 @@ export function serve(entrypoint, flags = {}) {
 
 		fetch: async (req, server) => {
 			const url = new URL(req.url)
+			const errorResponse = (file, errors) => responseError(file, errors, [url.pathname])
 			let pathname = url.pathname
 			try {
 			const response = await flags.fetch?.(req, server)
@@ -1772,7 +1793,7 @@ export function serve(entrypoint, flags = {}) {
 		websocket: {
 			open:    ws => {
 				sockets.add(ws)
-				const items = Array.from(_activeErrors.values(), ({file, time, payload}) => ({file, time, errors:payload}))
+				const items = Array.from(_activeErrors.values(), ({file, paths, time, payload}) => ({file, paths, time, errors:payload}))
 				ws.send(JSON.stringify({type:'diagnostics', items}))
 			},
 			close:   ws => { sockets.delete(ws) },
