@@ -8,6 +8,7 @@ import path from 'path';
 import { pathToFileURL } from 'node:url';
 import { rmSync } from "node:fs";
 import { serve } from './serve.js';
+import { resolveStaticDir, syncStaticDir } from './static-assets.js';
 import { checkImbaTypes, collectImbaFiles, startDevTypecheckServer, typecheckSession } from './typecheck.js';
 import { FrontendProject } from './frontend-project.js';
 import { startFrontendDevelopment } from './frontend-development.js';
@@ -34,6 +35,9 @@ try {
             serve: { type: 'boolean' },
             port: { type: 'string' },
             html: { type: 'string' },
+            static: { type: 'string' },
+            'static-out': { type: 'string' },
+            'static-ignore': { type: 'string', multiple: true },
             'spa-fallback': { type: 'string' },
             typecheck: { type: 'boolean' },
             tscheck: { type: 'boolean' },
@@ -113,6 +117,9 @@ if(flags.help) {
     console.log("   "+theme.flags('--serve')+"                               Start dev server with Hot Module Replacement");
     console.log("   "+theme.flags('--port <number>')+"                       Port for the dev server (default: 5200)");
     console.log("   "+theme.flags('--html <path>')+"                         Custom HTML file path (auto-detected if omitted)");
+    console.log("   "+theme.flags('--static <folder>')+"                     Optional static assets dir (served directly in --serve, copied on bundle)");
+    console.log("   "+theme.flags('--static-out <folder>')+"                 Target dir for copied static files in bundle mode (default: --outdir)");
+    console.log("   "+theme.flags('--static-ignore <pattern>')+"             Exclude matching static files or folders (repeatable, e.g. .manifest.md)");
     console.log("   "+theme.flags('--spa-fallback <module>')+"               Module exporting a synchronous SPA path predicate");
     console.log("");
     process.exit(0);
@@ -198,10 +205,25 @@ else if (flags.serve) {
         console.log("");
         process.exit(1);
     }
+    if (flags['static-out']) {
+        console.error('--static-out is only supported in bundle mode.');
+        process.exit(1);
+    }
+    if (flags['static-ignore']?.length && !flags.static) {
+        console.error('--static-ignore requires --static.');
+        process.exit(1);
+    }
+    let staticDir = null;
+    try {
+        staticDir = resolveStaticDir(flags.static);
+    } catch (error) {
+        console.error(error instanceof Error ? error.message : String(error));
+        process.exit(1);
+    }
     ensureBunfigPreload();
     const fallback = flags['spa-fallback'] ? (await import(pathToFileURL(path.resolve(flags['spa-fallback'])).href)).default : null;
     if (flags['spa-fallback'] && typeof fallback !== 'function') throw new Error('SPA fallback module must export a function');
-    serve(entrypoint, { port: parseInt(flags.port) || 5200, html: flags.html, fallback });
+    serve(entrypoint, { port: parseInt(flags.port) || 5200, html: flags.html, static: staticDir, staticIgnore: flags['static-ignore'], fallback });
     (frontendProject ? startFrontendDevelopment(entrypoint) : startDevTypecheckServer(entrypoint)).catch(error => {
         console.error(`TypeScript server unavailable: ${error.message}`);
     });
@@ -216,6 +238,20 @@ else if(!entrypoint || !flags.outdir) {
 }
 // build
 else {
+    if (flags['static-out'] && !flags.static) {
+        console.error('--static-out requires --static.');
+        process.exit(1);
+    }
+    if (flags['static-ignore']?.length && !flags.static) {
+        console.error('--static-ignore requires --static.');
+        process.exit(1);
+    }
+    try {
+        resolveStaticDir(flags.static);
+    } catch (error) {
+        console.error(error instanceof Error ? error.message : String(error));
+        process.exit(1);
+    }
     ensureBunfigPreload();
     const success = await bundle();
     if (!success && !flags.watch) process.exit(1);
@@ -224,21 +260,24 @@ else {
 
 function watch(callback) {
     if (flags.watch) {
-        const watcher = fs.watch(path.dirname(entrypoint), {recursive: true}, () => {
+        const trigger = () => {
             if (watchTimer) clearTimeout(watchTimer);
             watchTimer = setTimeout(() => {
                 watchTimer = null;
                 callback();
             }, 150);
-        });
-    
+        };
+        const watchers = [fs.watch(path.dirname(entrypoint), {recursive: true}, trigger)];
+        if (flags.static) {
+            const staticDir = resolveStaticDir(flags.static);
+            if (staticDir) watchers.push(fs.watch(staticDir, {recursive: true}, trigger));
+        }
+
         process.on("SIGINT", () => {
             if(flags.clearcache) rmSync(cache, { recursive: true, force: true });
 
-            if(watcher) {
-                watcher.close();
-                process.exit(0);
-            }
+            for (const watcher of watchers) watcher.close();
+            process.exit(0);
         });
     }
 }
@@ -319,8 +358,17 @@ async function bundle() {
             if (stats.reported)
                 console.log(theme.start(theme.failure(" Failure ") + theme.filename(` Imba compiler failed to proceed ${stats.failed} file${stats.failed > 1 ? 's' : ''}`)));
         }
-        else if (result.success && !stats.errors)
+        else if (result.success && !stats.errors) {
+            if (flags.static) {
+                const outDirAbs = path.resolve(flags.outdir);
+                const staticDir = resolveStaticDir(flags.static);
+                const staticOut = flags['static-out'] || flags.outdir;
+                const preserve = new Set(result.outputs.map(output => path.resolve(outDirAbs, output.path)));
+                const copied = syncStaticDir(staticDir, staticOut, preserve, flags['static-ignore'] || []);
+                console.log(theme.start(theme.success("Static ") + ` Copied ${theme.count(copied.length)} file${copied.length === 1 ? '' : 's'} to the folder: ${theme.filedir(staticOut)}`));
+            }
             console.log(theme.start(theme.success("Success") +` It took ${theme.time(Date.now() - start)} ms to bundle ${theme.count(stats.bundled)} file${stats.bundled > 1 ? 's' : ''} to the folder: ${theme.filedir(flags.outdir)}`));
+        }
 
         if (!result.success && !stats.errors) {
             console.log(theme.failure(' Failure ') + ' Bun could not build the bundle');

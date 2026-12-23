@@ -787,11 +787,16 @@ async function compileFile(filepath) {
 	}
 }
 
+import { createStaticMatcher } from './static-assets.js';
+
 // ─── HTML helpers ─────────────────────────────────────────────────────────────
 
-function findHtml(flagHtml) {
+function findHtml(flagHtml, staticDir) {
 	if (flagHtml) return flagHtml;
-	const candidates = ['./index.html', './public/index.html', './src/index.html'];
+	const candidates = [
+		...(staticDir ? [path.join(staticDir, 'index.html')] : []),
+		'./index.html', './public/index.html', './src/index.html',
+	];
 	return candidates.find(p => existsSync(p)) || './index.html';
 }
 
@@ -924,9 +929,11 @@ function transformHtml(html, entrypoint, imports = {}) {
 // ─── Dev server ───────────────────────────────────────────────────────────────
 
 export function serve(entrypoint, flags = {}) {
-	const port    = flags.port ?? 5200
-	const htmlPath = findHtml(flags.html)
-	const htmlDir  = path.dirname(htmlPath)
+	const port      = flags.port ?? 5200
+	const staticDir = flags.static ? path.resolve(flags.static) : null
+	const isStaticIgnored = createStaticMatcher(flags.staticIgnore || [])
+	const htmlPath  = findHtml(flags.html, staticDir)
+	const htmlDir   = path.dirname(htmlPath)
 	const srcDir   = flags.watchRoot ?? path.dirname(entrypoint)
 	const sockets  = new Set()
 	const moduleUrls = new Map()
@@ -1439,9 +1446,21 @@ export function serve(entrypoint, flags = {}) {
 		return { filepath, rel }
 	}
 
+	function isStaticFile(filepath) {
+		return Boolean(staticDir && within(staticDir, filepath) && !isStaticIgnored(path.relative(staticDir, path.resolve(filepath))))
+	}
+
+	function staticPaths(filepath) {
+		const rel = path.relative(staticDir, path.resolve(filepath)).split(path.sep).join('/')
+		const url = '/' + rel
+		return rel === 'index.html' ? ['/', url] : [url]
+	}
+
 	function scheduleCompile(filename) {
 		const file = watchedFile(filename)
-		if (!file || (!/\.(?:imba|ts|tsx|js|mjs|cjs|css)$/.test(file.rel) && !moduleUrls.has(file.filepath))) return
+		if (!file) return
+		const inStatic = isStaticFile(file.filepath)
+		if (!inStatic && !/\.(?:imba|ts|tsx|js|mjs|cjs|css)$/.test(file.rel) && !moduleUrls.has(file.filepath)) return
 		_vendorCache.clear()
 
 		const version = (_watchVersion.get(file.rel) || 0) + 1
@@ -1453,6 +1472,10 @@ export function serve(entrypoint, flags = {}) {
 		_debounce.set(file.rel, setTimeout(() => {
 			_debounce.delete(file.rel)
 			if (bundledFiles.has(file.filepath)) reloadChangedFile(file, version)
+			else if (inStatic) {
+				if (file.rel.endsWith('.css')) updateCssFile(file, version, staticPaths(file.filepath))
+				else reloadChangedFile(file, version, staticPaths(file.filepath))
+			}
 			else if (file.rel.endsWith('.imba')) compileChangedFile(file, version)
 			else if (file.rel.endsWith('.css')) updateCssFile(file, version)
 			else reloadChangedFile(file, version)
@@ -1463,21 +1486,21 @@ export function serve(entrypoint, flags = {}) {
 		return _watchVersion.get(file.rel) === version
 	}
 
-	function reloadChangedFile(file, version) {
+	function reloadChangedFile(file, version, paths = modulePaths(file.filepath)) {
 		if (!isCurrentChange(file, version)) return
 		clearError(file.rel)
 		printStatus(file.rel, 'ok', null, { fadeAfter: 3500 })
-		broadcast({ type: 'reload', file: file.rel, paths: modulePaths(file.filepath) })
+		broadcast({ type: 'reload', file: file.rel, paths })
 	}
 
-	async function updateCssFile(file, version) {
+	async function updateCssFile(file, version, paths = modulePaths(file.filepath)) {
 		try {
 			const css = existsSync(file.filepath) ? await Bun.file(file.filepath).text() : ''
 			if (!isCurrentChange(file, version) || publishedCss.get(file.filepath) === css) return
 			publishedCss.set(file.filepath, css)
 			clearError(file.rel)
 			printStatus(file.rel, 'ok', null, { fadeAfter: 3500 })
-			broadcast({ type: 'css', file: file.rel, css, paths: modulePaths(file.filepath) })
+			broadcast({ type: 'css', file: file.rel, css, paths })
 		} catch (error) {
 			if (isCurrentChange(file, version)) reportError(file.rel, [error])
 		}
@@ -1548,6 +1571,7 @@ export function serve(entrypoint, flags = {}) {
 		watchers.set(directory, watcher)
 	}
 	observe(srcRoot)
+	if (staticDir && existsSync(staticDir)) observe(staticDir)
 
 	// ── HTTP + WebSocket server ────────────────────────────────────────────────
 
@@ -1587,7 +1611,11 @@ export function serve(entrypoint, flags = {}) {
 			const mounted = pathname.startsWith('/__bimba_files__/')
 			const sourceFile = mounted ? sources.resolve(pathname) || resources.resolve(pathname) : null
 			if (mounted && !sourceFile) return new Response('Not Found', {status:404})
-			const localFile = () => sourceFile || resolveFileCandidate(path.join(htmlDir, pathname)) || resolveFileCandidate('.' + pathname)
+			if (!mounted && staticDir && isStaticIgnored(pathname)) return new Response('Not Found', {status:404})
+			const localFile = () => sourceFile
+				|| (staticDir && resolveFileCandidate(path.resolve(staticDir, '.' + pathname)))
+				|| resolveFileCandidate(path.join(htmlDir, pathname))
+				|| resolveFileCandidate('.' + pathname)
 			const sourcePath = sourceFile || pathname
 			const lastSegment = pathname.split('/').pop()
 			const fallback = !mounted && (flags.fallback ? flags.fallback(pathname) : !lastSegment.includes('.'))
@@ -1718,8 +1746,23 @@ export function serve(entrypoint, flags = {}) {
 
 			if (mounted) return new Response('Not Found', {status:404})
 
-			// Static files: check htmlDir first (for assets relative to HTML), then root
+			// Static files: check explicit --static dir first, then htmlDir, then root
 			try {
+				if (staticDir) {
+					const inStaticPath = path.resolve(staticDir, '.' + pathname)
+					if (inStaticPath.startsWith(staticDir + path.sep)) {
+						const rel = path.relative(staticDir, inStaticPath)
+						if (!isStaticIgnored(rel)) {
+							const inStatic = Bun.file(inStaticPath)
+							if (await inStatic.exists()) {
+								await markSuccess('static:' + normalizeFile(inStaticPath))
+								return new Response(inStatic)
+							}
+						} else {
+							return new Response('Not Found', { status: 404 })
+						}
+					}
+				}
 				const inHtmlDirPath = path.join(htmlDir, pathname)
 				const inHtmlDir = Bun.file(inHtmlDirPath)
 				if (await inHtmlDir.exists()) {
